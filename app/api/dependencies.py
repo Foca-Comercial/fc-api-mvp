@@ -14,11 +14,12 @@ from app.schemas.common.page_schema import (
     PageParams,
     SortDirection,
 )
+from app.utils.enums.role_name import RoleName
 from app.utils.exceptions.business_exceptions import ForbiddenError, UnauthorizedError
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
-ADMIN_ROLE = "ADMINISTRADOR"
+ADMIN_ROLE = RoleName.ADMIN.value
 
 
 @dataclass

@@ -45,7 +45,9 @@ from app.schemas.coreModule.route_order_schema import (
     RouteTemplateProduct,
 )
 from app.services.base_service import BaseService
+from app.services.coreModule.order_events import publish_orders_changed
 from app.utils.enums.invoice_type import InvoiceType
+from app.utils.enums.order_change_action import OrderChangeAction
 from app.utils.enums.order_state import OrderState
 from app.utils.enums.payment_method import PaymentMethod
 from app.utils.exceptions.business_exceptions import (
@@ -309,6 +311,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
             invoice_type=invoice_type,
             observations=order_in.observations,
         )
+        publish_orders_changed(db, OrderChangeAction.CREATED, [order])
         db.commit()
         db.refresh(order)
         return order
@@ -604,6 +607,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
             )
             for client_order in obj_in.orders
         ]
+        publish_orders_changed(db, OrderChangeAction.CREATED, orders)
         db.commit()
         for order in orders:
             db.refresh(order)
@@ -632,6 +636,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         order.dispatch_time = datetime.now(BOGOTA_TZ).time()
 
         db.add(order)
+        publish_orders_changed(db, OrderChangeAction.DISPATCHED, [order])
         db.commit()
         db.refresh(order)
         return order
@@ -675,6 +680,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         for order in orders:
             order.state = OrderState.DISPATCHED
             order.dispatch_time = dispatch_time
+        publish_orders_changed(db, OrderChangeAction.DISPATCHED, orders)
         db.commit()
         for order in orders:
             db.refresh(order)
@@ -722,6 +728,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         order.cancelled_at = datetime.now(BOGOTA_TZ)
         order.id_user_canceller = id_user
 
+        publish_orders_changed(db, OrderChangeAction.CANCELLED, [order])
         db.commit()
         db.refresh(order)
         return order
@@ -741,6 +748,7 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         order.delivery_time = datetime.now(BOGOTA_TZ).time()
 
         db.add(order)
+        publish_orders_changed(db, OrderChangeAction.DELIVERED, [order])
         db.commit()
         db.refresh(order)
         return order
@@ -896,6 +904,8 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
             # registra quién y cuándo; el PATCH y la cancelación no la tocan
             order.items_updated_at = func.now()  # type: ignore[assignment]
             order.id_user_items_updater = id_user
+            # Reenviar la misma lista no cambia nada: no se avisa
+            publish_orders_changed(db, OrderChangeAction.ITEMS_UPDATED, [order])
         db.add(order)
         db.commit()
         db.refresh(order)
@@ -917,6 +927,14 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
             # Cambia de día: recibe el consecutivo del día de destino (conservar
             # el anterior podría repetir un PO en el tablero de ese día)
             db_obj.purchase_order = self._next_purchase_order(db, new_date)
+        # Antes del commit que hace repository.update. Si se reprograma, avisa al
+        # día de origen (db_obj aún lo tiene) y al de destino.
+        publish_orders_changed(
+            db,
+            OrderChangeAction.UPDATED,
+            [db_obj],
+            extra_dates=[new_date] if new_date is not None else [],
+        )
         return self.repository.update(db, db_obj=db_obj, obj_in=obj_in)
 
     def _validate_before_update(

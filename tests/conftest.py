@@ -37,6 +37,9 @@ if "test" not in (make_url(TEST_DATABASE_URL).database or "").lower():
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.setdefault("SECRET_KEY", "clave-solo-para-tests")
 os.environ["DEBUG"] = "false"
+# Sin oyente LISTEN en los tests: cada TestClient arranca el lifespan de la app.
+# Los servicios siguen ejecutando pg_notify (se revierte con la transacción).
+os.environ["REALTIME_ENABLED"] = "false"
 
 from decimal import Decimal
 from types import SimpleNamespace
@@ -48,6 +51,7 @@ from sqlalchemy.orm import Session
 from alembic import command
 from app.api.dependencies import CurrentUser, get_current_user
 from app.core.config import settings
+from app.core.realtime import publisher
 from app.db.database import engine, get_db
 from app.main import app
 from app.models.coreModule.client import Client
@@ -229,3 +233,19 @@ def admin(client, data, writer):
         user=data.taker, roles=["ADMINISTRADOR"]
     )
     return client
+
+
+@pytest.fixture()
+def realtime_events(monkeypatch):
+    """Eventos del tiempo real publicados durante el test, en orden. Además de
+    registrarlos se ejecuta el pg_notify real (valida el SQL dentro de la
+    transacción; la BD no lo entrega porque el test no confirma)."""
+    published = []
+    original = publisher.publish
+
+    def _record(db, event):
+        published.append(event)
+        original(db, event)
+
+    monkeypatch.setattr(publisher, "publish", _record)
+    return published

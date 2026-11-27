@@ -26,6 +26,11 @@ class Settings(BaseSettings):
     # Código (user_vehicle.code) del vendedor al que el cierre asigna los
     # pedidos despachados/entregados sin conductor. Siigo lo recibe como 1.
     DEFAULT_SELLER_CODE: str = Field("01", min_length=2, max_length=2)
+    # Tiempo real (SSE + LISTEN/NOTIFY). En False no se arranca el oyente de la
+    # BD: los servicios siguen publicando, pero nadie reparte los eventos.
+    REALTIME_ENABLED: bool = True
+    # Segundos sin eventos tras los que el stream manda un ping
+    REALTIME_HEARTBEAT_SECONDS: int = Field(15, ge=5, le=60)
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 

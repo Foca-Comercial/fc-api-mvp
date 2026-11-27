@@ -27,6 +27,10 @@ COOKIE_SAMESITE=lax
 # COOKIE_DOMAIN=
 # CORS: solo si el front vive en otro origen (lista JSON). Vacío en desarrollo (proxy)
 # CORS_ORIGINS=["https://app.ejemplo.com"]
+# Tiempo real (SSE). En producción, CORS_ORIGINS debe tener el dominio del front
+# (el stream va directo a la API, no por el rewrite)
+# REALTIME_ENABLED=true
+# REALTIME_HEARTBEAT_SECONDS=15
 ```
 
 ### Google Sheets (archivado mensual)
@@ -71,7 +75,15 @@ python -m app.db.seeds
 
 Ejecutar API
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --timeout-graceful-shutdown 3
+```
+
+`--timeout-graceful-shutdown` es necesario por el **tiempo real** (SSE): uvicorn no se
+apaga (ni recarga con `--reload`) mientras haya un stream abierto, y el tablero mantiene
+uno por pestaña. Con la opción cierra los streams a los 3 s y el navegador se reconecta
+solo. En producción (Render), el comando de arranque también la lleva:
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port $PORT --timeout-graceful-shutdown 5
 ```
 
 ## Pruebas
@@ -106,6 +118,21 @@ Revertir todas las migraciones (elimina las tablas y sus datos)
 ```bash
 alembic downgrade base
 ```
+
+## Tiempo real (SSE)
+
+El tablero de despachos recibe los cambios de los demás usuarios por
+`GET /api/v1/events/stream` (ver `docs/ARQUITECTURA.md`, "Tiempo real"). En desarrollo
+funciona por el proxy de `ng serve`. En producción el front se conecta **directo** a la
+URL de la API (el rewrite del static site de Render agrupa la respuesta en bloques), así
+que la API necesita el dominio del front en CORS:
+
+```
+CORS_ORIGINS=["https://<dominio-del-front>.onrender.com"]
+```
+
+Variables opcionales: `REALTIME_ENABLED` (por defecto `true`) y
+`REALTIME_HEARTBEAT_SECONDS` (por defecto `15`).
 
 ## Autenticación (refresh token en cookie)
 

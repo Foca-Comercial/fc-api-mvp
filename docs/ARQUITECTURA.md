@@ -26,6 +26,7 @@ adaptada a las convenciones idiomáticas de Python y FastAPI.
 | Seeds | Archivos `.jsonc` leídos con `json5` |
 | Archivado mensual | Google Sheets vía `gspread` + `google-auth` (cuenta de servicio) |
 | Exportación a Siigo | Excel `.xlsx` generado con `openpyxl` |
+| Tiempo real | SSE (`StreamingResponse`) + `LISTEN/NOTIFY` de PostgreSQL (`psycopg2`) |
 
 ---
 
@@ -40,6 +41,8 @@ app/
 │       ├── auth/
 │       │   ├── auth_router.py   # Login, refresh, logout, logout-all
 │       │   └── secured_router.py # APIRouter extendido: rol ADMINISTRADOR por defecto
+│       ├── realtime/
+│       │   └── realtime_router.py # GET /events/stream (SSE; ver "Tiempo real")
 │       ├── securityModule/      # Person, User, Role, UserRole
 │       ├── coreModule/          # Client, Product, Order, OrderDetail, etc.
 │       └── parametersModule/    # Zone, Neighborhood, Route, Vehicle
@@ -47,6 +50,13 @@ app/
 │   ├── config.py                 # Settings (pydantic-settings), lee .env
 │   ├── security.py               # JWT: create/decode access token, refresh token helpers
 │   ├── timezone.py               # BOGOTA_TZ, today_bogota() y rangos de día/mes en Bogotá
+│   ├── realtime/                 # Tiempo real (transversal, ver sección 10 "Tiempo real")
+│   │   ├── events.py             # RealtimeEvent (data para el navegador, scope para el servidor)
+│   │   ├── audience.py           # Quién recibe cada tipo de evento (seguro por defecto)
+│   │   ├── publisher.py          # publish(db, evento): pg_notify en la transacción del servicio
+│   │   ├── listener.py           # PgEventListener: LISTEN en un hilo, reparte al broker
+│   │   ├── broker.py             # Reparte a las conexiones SSE abiertas del proceso
+│   │   └── sse.py                # event_stream: formato SSE, ping, expiración del token
 │   └── strategies/
 │       └── deletion_strategy.py  # SoftDeleteStrategy / HardDeleteStrategy
 ├── db/
@@ -80,7 +90,8 @@ app/
 │   ├── validation.py             # UniqueRule, ReferenceRule, UniqueTogether
 │   ├── auth/                     # AuthService (login/refresh/logout)
 │   ├── pdf/                      # PdfService (comprobantes de despacho) + assets/logo
-│   └── <mismos módulos que models/>   # coreModule incluye además:
+│   └── <mismos módulos que models/>   # coreModule incluye además order_events.py
+│       # (eventos en tiempo real del pedido),
 │       # archive_export.py (tabla del mes para Sheets), sheets_writer.py (SheetsWriter /
 │       # GoogleSheetsWriter), closure_consolidation.py (motor del cierre, sin BD) y
 │       # closure_export.py (Excel del cierre: 3 hojas)
@@ -90,6 +101,9 @@ app/
     │   └── business_exceptions.py    # Jerarquía BusinessError
     ├── enums/                        # Enums centralizados (los modelos solo los importan)
     │   ├── archive_status.py         # ArchiveStatus (EXPORTED/PURGED)
+    │   ├── order_change_action.py    # OrderChangeAction (acción de un evento orders.changed)
+    │   ├── realtime_event_type.py    # RealtimeEventType (orders.changed, resync)
+    │   ├── role_name.py              # RoleName (ADMINISTRADOR, GESTOR_COMERCIAL, VENDEDOR)
     │   ├── day_week.py               # DayWeek (1 = lunes ... 7 = domingo)
     │   ├── delete_type.py            # DeletionType (SOFT/HARD)
     │   └── order_state.py            # OrderState
@@ -135,7 +149,9 @@ suyo con estas variables:
 | `COOKIE_SECURE` | No | `false` (`true` en producción con HTTPS) |
 | `COOKIE_SAMESITE` | No | `lax` (`none` si front y API quedan en dominios distintos; exige `Secure`) |
 | `COOKIE_DOMAIN` | No | — (dominio de la cookie del refresh token) |
-| `CORS_ORIGINS` | No | `[]` (sin CORS: el front usa el proxy de desarrollo o el mismo origen) |
+| `CORS_ORIGINS` | No | `[]` (sin CORS: el front usa el proxy de desarrollo o el mismo origen). En producción, el dominio del front: el stream del tiempo real va directo a la API |
+| `REALTIME_ENABLED` | No | `True` (en `False` no se arranca el oyente `LISTEN`; los tests lo apagan) |
+| `REALTIME_HEARTBEAT_SECONDS` | No | `15` (ping del stream SSE sin eventos; 5–60) |
 
 ---
 
@@ -1291,6 +1307,82 @@ Exportación y purga se serializan con un `pg_advisory_xact_lock`: una a la vez.
 depende del protocolo `SheetsWriter`, inyectado con `Depends(get_sheets_writer)`; en los
 tests se reemplaza por `FakeSheetsWriter` y nunca se llama a Google.
 
+### Tiempo real — SSE + LISTEN/NOTIFY
+
+Los cambios de un usuario se reflejan al instante en los demás. Hoy lo usa el
+**tablero de despachos** (reemplaza el polling de 60 s); está hecho como pieza común
+(`app/core/realtime/`) para que otras vistas (p. ej. la futura de domiciliarios) solo
+declaren sus eventos y su regla de audiencia.
+
+```
+OrderService ──publish(db, evento)──> pg_notify (en SU transacción) ──commit──> PostgreSQL
+                                                                                    │ NOTIFY
+navegador <──SSE── event_stream <── cola por conexión <── broker <── PgEventListener (LISTEN, hilo)
+```
+
+**Por qué SSE:** el tablero solo necesita servidor → navegador (las acciones ya viajan
+por REST); SSE es HTTP normal, con reconexión y sin protocolo propio. WebSocket agrega
+complejidad que no se usa y Render no lo soporta por el rewrite del static site; los
+webhooks son servidor → servidor.
+
+**Publicar (`publisher.publish`).** `pg_notify` se ejecuta **en la misma transacción**
+del cambio, después de las validaciones y antes del `commit`: PostgreSQL solo entrega el
+aviso si la transacción se confirma, así que un rollback no avisa nada y nunca llega un
+evento de algo que no quedó guardado. Funciona igual con varios workers o instancias
+(todos los oyentes reciben el NOTIFY). Payload máx. ~7500 bytes: si no cabe, se envía sin
+`ids` (el navegador recarga igual). Se llama como `publisher.publish(...)` para que los
+tests lo reemplacen.
+
+**Evento (`RealtimeEvent`).** `type` (`RealtimeEventType`), `data` (lo único que llega al
+navegador) y `scope` (solo para decidir la audiencia; nunca se envía). Los eventos
+**no llevan datos del negocio** (clientes, montos): el navegador vuelve a pedir su vista a
+los endpoints de siempre, con sus filtros y permisos. Así no se duplica lógica.
+
+**`orders.changed`** (`services/coreModule/order_events.py`):
+`{"action": "...", "ids": [...], "dates": ["AAAA-MM-DD"]}`. Lo publican la creación
+(individual y por ruta: un evento con todos los pedidos), `dispatch` y `dispatch-batch`,
+`deliver`, `cancel`, el `PATCH` (con el día de origen y el de destino si se reprograma) y
+`PUT /items-order` (solo si la lista cambió). Una operación que falla no publica.
+
+**Audiencia (`audience.py`), seguro por defecto como `SecuredRouter`:** el navegador no
+elige qué escuchar. ADMINISTRADOR recibe todo, `resync` le llega a todos y un tipo sin
+regla en `AUDIENCE_RULES` solo le llega al ADMINISTRADOR. `orders.changed` →
+`GESTOR_COMERCIAL`. Una regla recibe el suscriptor y el evento, así puede filtrar por el
+`scope` (la vista del domiciliario filtrará por el `id_user` de sus pedidos). El filtro se
+aplica en el broker, antes de encolar.
+
+**Oyente (`listener.py`).** Uno por proceso, en un hilo, con una conexión `psycopg2`
+dedicada (fuera del pool, con keepalives). Se arranca y detiene en el `lifespan` de
+`main.py` si `REALTIME_ENABLED`. Si la conexión se cae reintenta (1, 2, 5, 10, 30 s) y al
+volver manda `resync` a todos (los avisos de mientras estuvo caída se perdieron).
+
+**Broker (`broker.py`).** Una cola acotada (100) por conexión, entregada desde el hilo
+del oyente con `loop.call_soon_threadsafe`. Si una conexión no lee y su cola se llena, se
+vacía y recibe `resync`: la memoria no crece por una red lenta.
+
+**Stream (`GET /events/stream`, `sse.py`).** Al conectar: `retry: 3000` y
+`event: ready` (el navegador recarga: pudo perderse algo mientras estaba desconectado).
+Luego un evento por cambio, `: ping` cada `REALTIME_HEARTBEAT_SECONDS` sin eventos (evita
+cortes por inactividad y detecta desconexiones) y, cuando vence el access token,
+`event: reconnect` y cierra: el navegador renueva el token y se reconecta. Cada 5 min se
+revisa que el usuario siga activo (sesión corta, en un hilo); si no, se cierra y la
+reconexión responde 401.
+
+- **Autenticación sin `SecuredRouter` (excepción consciente):** sus dependencias pasan por
+  `get_db`, y una dependencia con `yield` vive lo que dure la respuesta: un stream de hasta
+  60 min dejaría una conexión del pool ocupada por pestaña. `authenticate_stream` aplica
+  las mismas reglas (JWT válido, usuario existente y activo, roles del token) con una
+  sesión corta (`get_session_factory`, que los tests reemplazan) cerrada antes de
+  transmitir.
+- **Bearer en el header, no en la URL:** el front lee el stream con `fetch` (EventSource
+  no permite headers; un token en la URL queda en los logs).
+- **En producción el front se conecta directo a la API**, no por el rewrite del static
+  site de Render (que agrupa la respuesta en bloques): requiere `CORS_ORIGINS`. Render
+  corta respuestas HTTP a los 100 min; el token (60 min) cierra antes.
+- **Apagado:** uvicorn espera a que terminen las conexiones abiertas antes de apagarse (o
+  recargar con `--reload`), y un stream no termina solo: el comando de arranque lleva
+  `--timeout-graceful-shutdown` (ver README). Los navegadores se reconectan.
+
 ### Ciclo de vida del pedido — máquina de estados
 
 ```
@@ -1415,6 +1507,12 @@ Cómo ejecutarlas: ver `README.md`.
   hojas, la huella y los días sin cerrar (`test_shift_closure.py`). Para cancelar un pedido
   directo en la BD en un test: `mark_cancelled(db, id)` de `tests/helpers.py` (pone el
   motivo que exige `chk_order_cancel_reason`).
+- **Tiempo real:** núcleo sin BD — evento, audiencia, broker y stream SSE
+  (`test_realtime_core.py`); eventos de cada operación del pedido y ninguno si falla, con
+  el fixture `realtime_events` (`test_realtime_orders.py`); NOTIFY que solo llega al
+  confirmar y el oyente real (`test_realtime_notify.py`, los únicos que hacen `commit`:
+  solo de `pg_notify`); autenticación del stream (`test_realtime_stream.py`). La suite
+  corre con `REALTIME_ENABLED=false` (sin oyente en cada `TestClient`).
 
 ---
 
@@ -1490,3 +1588,8 @@ Cómo ejecutarlas: ver `README.md`.
     (`hybrid_property` del modelo o un módulo de cálculo sin BD), nunca reescritas en cada
     servicio. Reportes que deben cuadrar entre sí (cierre) → una sola carga de datos y todo
     calculado sobre los mismos objetos, con tests que crucen los totales.
+19. Toda operación que cambie algo que otra pantalla muestre en tiempo real publica su
+    evento con `publisher.publish(db, ...)` **después de validar y antes del commit**, con
+    datos mínimos (ids, días; nunca datos del negocio). Un tipo de evento nuevo va en
+    `RealtimeEventType` y declara su regla en `AUDIENCE_RULES` (sin regla, solo
+    ADMINISTRADOR).

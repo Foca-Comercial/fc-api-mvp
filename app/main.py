@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -21,6 +24,7 @@ from app.api.routers.parametersModule import (
     vehicle_router,
     zone_router,
 )
+from app.api.routers.realtime import realtime_router
 from app.api.routers.securityModule import (
     person_router,
     role_router,
@@ -28,12 +32,33 @@ from app.api.routers.securityModule import (
     user_router,
 )
 from app.core.config import settings
+from app.core.realtime.broker import broker
+from app.core.realtime.listener import PgEventListener
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # Tiempo real: un oyente LISTEN por proceso reparte los NOTIFY a los streams
+    listener = (
+        PgEventListener(settings.DATABASE_URL, broker)
+        if settings.REALTIME_ENABLED
+        else None
+    )
+    if listener is not None:
+        listener.start()
+    try:
+        yield
+    finally:
+        if listener is not None:
+            listener.stop()
+
 
 app = FastAPI(
     title="FC API MVP",
     description="API para gestión comercial - Foca Comercial",
     version="0.1.0",
     swagger_ui_parameters={"docExpansion": "none"},
+    lifespan=lifespan,
 )
 
 # CORS: solo si el front vive en otro origen que la API. Con cookies hay que listar
@@ -73,6 +98,9 @@ app.include_router(shift_closure_router.router, prefix="/api/v1")
 app.include_router(client_route_router.router, prefix="/api/v1")
 app.include_router(archive_router.router, prefix="/api/v1")
 app.include_router(driver_router.router, prefix="/api/v1")
+
+# Realtime (SSE)
+app.include_router(realtime_router.router, prefix="/api/v1")
 
 # Registro de Excepciones
 register_exception_handlers(app)
