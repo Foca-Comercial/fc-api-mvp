@@ -1,9 +1,18 @@
 """Panel de administración: domiciliarios y sus asignaciones con vehículos.
 
 Un domiciliario es Person + User + UserRole (VENDEDOR); se crea en una sola
-transacción con usuario "nombre.apellido" (sufijo si ya existe) y la contraseña
-inicial de la data inicial (hoy el VENDEDOR no inicia sesión; se cambiará cuando
-exista la app del domiciliario).
+transacción con el número de documento: usuario "us" + documento y el documento
+como contraseña (el personal cambia seguido; el ADMINISTRADOR le entrega sus
+credenciales). Credenciales:
+- Las contraseñas se guardan con hash (Argon2): no se pueden consultar, solo
+  restablecer (`reset_password`: al documento o a una nueva). Restablecer cierra
+  todas las sesiones abiertas del domiciliario.
+- El usuario se puede editar (único). Cambiar el documento no cambia ni el usuario
+  ni la contraseña.
+- Un domiciliario con otro rol (p. ej. ADMINISTRADOR) no cambia de usuario ni de
+  contraseña desde este panel: se le quitaría o cambiaría el acceso al sistema.
+- Los domiciliarios creados antes no tienen documento ni contraseña conocida: el
+  administrador les registra el documento y restablece su contraseña.
 
 Cada asignación (`user_vehicle`) es la pareja domiciliario + vehículo con su código
 de vendedor para Siigo. Reglas:
@@ -21,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.coreModule.user_vehicle import UserVehicle
+from app.models.securityModule.person import Person
 from app.models.securityModule.user import User
 from app.models.securityModule.user_role import UserRole
 from app.repositories.coreModule.driver_repository import driver_repository
@@ -33,6 +43,9 @@ from app.repositories.securityModule.user_repository import user_repository
 from app.repositories.securityModule.user_role_repository import (
     user_role_repository,
 )
+from app.repositories.securityModule.user_session_repository import (
+    user_session_repository,
+)
 from app.schemas.common.page_schema import Page, PageParams
 from app.schemas.coreModule.driver_schema import (
     DriverAdminFilters,
@@ -41,10 +54,11 @@ from app.schemas.coreModule.driver_schema import (
     DriverAssignmentRow,
     DriverAssignmentUpdate,
     DriverCreate,
+    DriverPasswordReset,
     DriverUpdate,
     NextSellerCode,
 )
-from app.services.validation import ensure_reference
+from app.services.validation import ensure_reference, ensure_unique
 from app.utils.exceptions.business_exceptions import (
     BusinessRuleViolationError,
     BusinessValidationError,
@@ -52,18 +66,18 @@ from app.utils.exceptions.business_exceptions import (
     EntityNotFoundError,
 )
 from app.utils.helpers.password_helper import hash_password
-from app.utils.helpers.string_helper import username_base
 
-# Contraseña inicial, la misma de la data inicial (decisión del negocio: el
-# VENDEDOR aún no inicia sesión). Se cambiará al construir la app del domiciliario.
-INITIAL_PASSWORD = "contrasena"
+# Usuario del domiciliario: este prefijo + su número de documento
+USERNAME_PREFIX = "us"
 
-_PERSON_FIELDS = ("name", "last_name", "phone", "email")
-# Campos que un PATCH no puede dejar en null (columnas NOT NULL)
+_PERSON_FIELDS = ("name", "last_name", "document_number", "phone", "email")
+# Campos que un PATCH no puede dejar en null (columnas NOT NULL). El documento sí
+# puede quedar vacío (los domiciliarios de antes no lo tienen).
 _REQUIRED_DRIVER = {
     "name": "El nombre del domiciliario",
     "last_name": "El apellido del domiciliario",
     "active": "El estado del domiciliario",
+    "username": "El usuario del domiciliario",
 }
 _REQUIRED_ASSIGNMENT = {
     "code": "El código de la asignación",
@@ -91,6 +105,9 @@ class DriverService:
                 "domiciliarios.",
                 rule_code="SELLER_ROLE_MISSING",
             )
+        username = driver_username(obj_in.document_number)
+        self._ensure_document_free(db, obj_in.document_number)
+        self._ensure_username_free(db, username)
         # Persona + usuario + rol en una sola transacción (flush, un único commit)
         person = person_repository.add(
             db, obj_in_data={**obj_in.model_dump(), "active": True}
@@ -98,8 +115,8 @@ class DriverService:
         user = user_repository.add(
             db,
             obj_in_data={
-                "username": self._free_username(db, obj_in.name, obj_in.last_name),
-                "password": hash_password(INITIAL_PASSWORD),
+                "username": username,
+                "password": hash_password(obj_in.document_number),
                 "id_person": person.id_person,
                 "active": True,
             },
@@ -120,26 +137,51 @@ class DriverService:
         user: User = seller_role.user
         sent = obj_in.model_fields_set
         _ensure_not_null(obj_in, _REQUIRED_DRIVER)
+        person = user.person
 
         if "active" in sent and obj_in.active is False and user.active:
-            if driver_repository.has_other_roles(db, id_user):
-                raise BusinessValidationError(
-                    "Este usuario también tiene otro rol (p. ej. ADMINISTRADOR); "
-                    "desactivarlo le quitaría el acceso al sistema.",
-                    field="active",
-                    code="DRIVER_PROTECTED",
-                )
+            self._ensure_only_seller(db, id_user, "active")
             if driver_repository.owns_default_seller(db, seller_role.id_user_role):
                 raise _default_seller_error("active")
+        username_changes = "username" in sent and obj_in.username != user.username
+        if username_changes:
+            self._ensure_only_seller(db, id_user, "username")
+            self._ensure_username_free(db, obj_in.username, exclude=user)  # type: ignore[arg-type]
+        if (
+            "document_number" in sent
+            and obj_in.document_number is not None
+            and obj_in.document_number != person.document_number
+        ):
+            self._ensure_document_free(db, obj_in.document_number, exclude=person)
 
-        person = user.person
         for field in _PERSON_FIELDS:
             if field in sent:
                 setattr(person, field, getattr(obj_in, field))
+        if username_changes:
+            user.username = obj_in.username  # type: ignore[assignment]
         if "active" in sent:
             user.active = person.active = bool(obj_in.active)
         db.commit()
         return self._driver_row(db, id_user)
+
+    def reset_password(
+        self, db: Session, *, id_user: int, obj_in: DriverPasswordReset
+    ) -> None:
+        """Nueva contraseña o, sin ella, el número de documento. Cierra todas las
+        sesiones del domiciliario (tendrá que volver a iniciar sesión)."""
+        user: User = self._seller_role(db, id_user).user
+        self._ensure_only_seller(db, id_user, "password")
+        password = obj_in.password or user.person.document_number
+        if not password:
+            raise BusinessValidationError(
+                "El domiciliario no tiene número de documento registrado: escribe "
+                "la nueva contraseña o registra primero su documento.",
+                field="password",
+                code="DOCUMENT_REQUIRED",
+            )
+        user.password = hash_password(password)
+        # Revoca sus refresh tokens y confirma todo en el mismo commit
+        user_session_repository.revoke_all_for_user(db, id_user)
 
     # ------------------------------------------------------------------
     # Asignaciones
@@ -269,16 +311,37 @@ class DriverService:
         return assignment
 
     @staticmethod
-    def _free_username(db: Session, name: str, last_name: str) -> str:
-        """nombre.apellido; si existe, nombre.apellido2, nombre.apellido3…"""
-        base = username_base(name, last_name)
-        taken = driver_repository.usernames_like(db, base)
-        if base not in taken:
-            return base
-        suffix = 2
-        while f"{base}{suffix}" in taken:
-            suffix += 1
-        return f"{base}{suffix}"
+    def _ensure_only_seller(db: Session, id_user: int, field: str) -> None:
+        """Un usuario con otro rol (p. ej. ADMINISTRADOR) no se desactiva ni cambia
+        de credenciales desde este panel."""
+        if driver_repository.has_other_roles(db, id_user):
+            raise BusinessValidationError(
+                "Este usuario también tiene otro rol (p. ej. ADMINISTRADOR); "
+                "cambiarlo desde aquí le quitaría o cambiaría el acceso al sistema.",
+                field=field,
+                code="DRIVER_PROTECTED",
+            )
+
+    @staticmethod
+    def _ensure_document_free(
+        db: Session, document_number: str, *, exclude: Person | None = None
+    ) -> None:
+        ensure_unique(
+            db,
+            person_repository,
+            "document_number",
+            document_number,
+            label="Número de documento",
+            exclude=exclude,
+        )
+
+    @staticmethod
+    def _ensure_username_free(
+        db: Session, username: str, *, exclude: User | None = None
+    ) -> None:
+        ensure_unique(
+            db, user_repository, "username", username, label="Usuario", exclude=exclude
+        )
 
     @staticmethod
     def _ensure_vehicle(db: Session, id_vehicle: int) -> None:
@@ -328,6 +391,11 @@ class DriverService:
         if row is None:
             raise EntityNotFoundError("Asignación", id_user_vehicle)
         return DriverAssignmentRow.model_validate(row, from_attributes=True)
+
+
+def driver_username(document_number: str) -> str:
+    """Usuario del domiciliario: "us" + documento (us1075234567)."""
+    return f"{USERNAME_PREFIX}{document_number}"
 
 
 def _ensure_not_null(obj_in, required: dict[str, str]) -> None:

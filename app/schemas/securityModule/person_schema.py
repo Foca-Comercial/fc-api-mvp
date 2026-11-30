@@ -8,6 +8,9 @@ from app.utils.schema_types import UpperText
 class PersonBase(BaseModel):
     name: UpperText = Field(..., max_length=100)
     last_name: UpperText = Field(..., max_length=100)
+    document_number: str | None = Field(
+        None, pattern=r"^\d{5,15}$", description="Solo dígitos (5 a 15)"
+    )
     phone: str | None = Field(None, max_length=10)
     email: EmailStr | None = Field(None, max_length=50)
     active: bool = True

@@ -12,6 +12,7 @@ from app.schemas.coreModule.driver_schema import (
     DriverAssignmentRow,
     DriverAssignmentUpdate,
     DriverCreate,
+    DriverPasswordReset,
     DriverUpdate,
     NextSellerCode,
 )
@@ -28,7 +29,7 @@ def list_drivers_admin(
         None,
         min_length=1,
         max_length=100,
-        description="Nombre o apellido (contiene) o código (empieza por)",
+        description="Nombre o apellido (contiene), código o documento (empieza por)",
     ),
     active: bool | None = Query(None, description="Sin valor: activos e inactivos"),
     params: PageParams = Depends(get_page_params),  # noqa: B008
@@ -46,7 +47,8 @@ def get_next_seller_code(db: Session = Depends(get_db)):  # noqa: B008
     return driver_service.next_code(db)
 
 
-# Crea persona + usuario (nombre.apellido) + rol VENDEDOR en una transacción
+# Crea persona + usuario ("us" + documento, contraseña = documento) + rol VENDEDOR
+# en una transacción
 @router.post(
     "/admin", response_model=DriverAdminRow, status_code=status.HTTP_201_CREATED
 )
@@ -54,7 +56,7 @@ def create_driver(driver_in: DriverCreate, db: Session = Depends(get_db)):  # no
     return driver_service.create(db, obj_in=driver_in)
 
 
-# Editar datos, desactivar ({"active": false}) o reactivar ({"active": true})
+# Editar datos y usuario, desactivar ({"active": false}) o reactivar ({"active": true})
 @router.patch("/admin/{user_id}", response_model=DriverAdminRow)
 def update_driver(
     user_id: int,
@@ -62,6 +64,17 @@ def update_driver(
     db: Session = Depends(get_db),  # noqa: B008
 ):
     return driver_service.update(db, id_user=user_id, obj_in=driver_in)
+
+
+# Restablecer la contraseña: la enviada o, sin ella, el número de documento. Cierra
+# sus sesiones. Las contraseñas no se consultan (se guardan con hash).
+@router.put("/admin/{user_id}/password", status_code=status.HTTP_204_NO_CONTENT)
+def reset_driver_password(
+    user_id: int,
+    body: DriverPasswordReset,
+    db: Session = Depends(get_db),  # noqa: B008
+):
+    driver_service.reset_password(db, id_user=user_id, obj_in=body)
 
 
 # --- Asignaciones domiciliario + vehículo (código de vendedor) ---

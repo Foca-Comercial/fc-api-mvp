@@ -15,29 +15,56 @@ from app.utils.schema_types import UpperText
 
 PHONE_PATTERN = r"^\d{10}$"
 SELLER_CODE_PATTERN = r"^\d{2}$"
+DOCUMENT_PATTERN = r"^\d{5,15}$"
+# Minúsculas, números y . _ - (el "us" + documento cumple)
+USERNAME_PATTERN = r"^[a-z0-9._-]{3,50}$"
+PASSWORD_MIN, PASSWORD_MAX = 5, 72
 
 
 # -----------------------------------------------------
 # Domiciliario (datos de la persona)
 # -----------------------------------------------------
 class DriverCreate(BaseModel):
-    """El usuario (nombre.apellido) y la contraseña inicial los pone el servicio."""
+    """El servicio crea el usuario "us" + documento con el documento como contraseña."""
 
     name: UpperText = Field(..., max_length=100)
     last_name: UpperText = Field(..., max_length=100)
+    document_number: str = Field(
+        ..., pattern=DOCUMENT_PATTERN, description="Solo dígitos (5 a 15)"
+    )
     phone: str | None = Field(None, pattern=PHONE_PATTERN, description="10 dígitos")
     email: EmailStr | None = Field(None, max_length=50)
 
 
 # PATCH parcial. `active` desactiva o reactiva al domiciliario (su usuario y persona).
+# `username` cambia el usuario con el que inicia sesión; cambiar el documento no lo
+# cambia (ni la contraseña): eso es explícito.
 @partial_model
 class DriverUpdate(DriverCreate):
     active: bool | None = None
+    username: str | None = Field(
+        None,
+        pattern=USERNAME_PATTERN,
+        description="3 a 50: minúsculas, números, punto, guion o guion bajo",
+    )
+
+    @field_validator("username", mode="before")
+    @classmethod
+    def _normalize_username(cls, value: object) -> object:
+        # Antes del patrón (con Optional, StringConstraints se aplicaría después)
+        return value.strip().lower() if isinstance(value, str) else value
+
+
+class DriverPasswordReset(BaseModel):
+    """Restablecer la contraseña. Sin `password` (o null) queda el número de
+    documento. Las contraseñas no se pueden consultar (se guardan con hash)."""
+
+    password: str | None = Field(None, min_length=PASSWORD_MIN, max_length=PASSWORD_MAX)
 
 
 @dataclass(frozen=True)
 class DriverAdminFilters:
-    search: str | None = None  # nombre o apellido (contiene) o código (empieza por)
+    search: str | None = None  # nombre o apellido, código o documento
     active: bool | None = None  # None = activos e inactivos
 
 
@@ -46,6 +73,7 @@ class DriverAdminRow(BaseModel):
     id_person: int
     name: str
     last_name: str
+    document_number: str | None
     phone: str | None
     email: str | None
     username: str

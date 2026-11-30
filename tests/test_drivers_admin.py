@@ -1,6 +1,8 @@
 """Panel de administración: domiciliarios (usuarios VENDEDOR) y sus asignaciones con
 vehículos (/drivers/admin)."""
 
+from itertools import count
+
 import pytest
 from sqlalchemy import select
 
@@ -9,6 +11,7 @@ from app.models.parametersModule.vehicle import Vehicle
 from app.models.securityModule.role import Role
 from app.models.securityModule.user import User
 from app.models.securityModule.user_role import UserRole
+from app.models.securityModule.user_session import UserSession
 from app.utils.helpers.password_helper import verify_password
 from tests.helpers import API, item
 
@@ -35,7 +38,12 @@ def vehicles(db):
     return nhr, vans
 
 
+_documents = count(1075000001)
+
+
 def _driver(api, name="Pedro", last_name="Pérez", **extra) -> dict:
+    """Crea un domiciliario; sin `document_number` usa uno nuevo cada vez."""
+    extra.setdefault("document_number", str(next(_documents)))
     response = api.post(URL, json={"name": name, "last_name": last_name, **extra})
     assert response.status_code == 201, response.text
     return response.json()
@@ -51,33 +59,54 @@ def _assign(api, id_user, id_vehicle, code="45"):
 
 
 def test_crea_persona_usuario_y_rol(admin, db, seller_role):
-    body = _driver(admin, phone="3001234567", email="pedro@correo.com")
+    body = _driver(
+        admin, document_number="1075234567", phone="3001234567", email="p@correo.com"
+    )
 
     assert body["name"] == "PEDRO"
     assert body["last_name"] == "PÉREZ"
-    assert body["username"] == "pedro.perez"
+    assert body["document_number"] == "1075234567"
+    assert body["username"] == "us1075234567"
     assert (body["active"], body["codes"], body["assignments_count"]) == (True, [], 0)
     assert body["protected"] is False
     user = db.get(User, body["id_user"])
-    assert verify_password("contrasena", user.password)
+    # La contraseña inicial es el documento (con hash: nunca en texto plano)
+    assert user.password != "1075234567"
+    assert verify_password("1075234567", user.password)
     roles = db.scalars(select(UserRole.id_role).where(UserRole.id_user == user.id_user))
     assert list(roles) == [seller_role.id_role]
 
 
-def test_el_usuario_no_se_repite(admin, seller_role):
-    first = _driver(admin)
-    second = _driver(admin)
-    accents = _driver(admin, name="José Luis", last_name="Peña Rojas")
+def test_el_documento_no_se_repite(admin, seller_role):
+    _driver(admin, document_number="1075234567")
 
-    assert first["username"] == "pedro.perez"
-    assert second["username"] == "pedro.perez2"
-    assert accents["username"] == "jose.pena"
+    response = admin.post(
+        URL, json={"name": "Ana", "last_name": "Gómez", "document_number": "1075234567"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["field"] == "document_number"
+
+
+def test_el_usuario_generado_no_choca_con_otro(admin, db, data, seller_role):
+    # Alguien ya tiene el usuario que le tocaría (p. ej. se lo pusieron a mano)
+    data.taker.username = "us1075234567"
+    db.commit()
+
+    response = admin.post(
+        URL, json={"name": "Ana", "last_name": "Gómez", "document_number": "1075234567"}
+    )
+
+    assert response.status_code == 409
+    assert response.json()["field"] == "username"
 
 
 def test_sin_rol_vendedor_no_se_crea(admin, db):
     assert db.scalar(select(Role).where(Role.name == "VENDEDOR")) is None
 
-    response = admin.post(URL, json={"name": "Pedro", "last_name": "Pérez"})
+    response = admin.post(
+        URL, json={"name": "Pedro", "last_name": "Pérez", "document_number": "12345"}
+    )
 
     assert response.status_code == 422
     assert response.json()["code"] == "SELLER_ROLE_MISSING"
@@ -89,10 +118,14 @@ def test_sin_rol_vendedor_no_se_crea(admin, db):
         {"phone": "123"},
         {"email": "no-es-correo"},
         {"name": "   "},
+        {"document_number": None},
+        {"document_number": "1234"},  # mínimo 5 dígitos
+        {"document_number": "10.752.345"},  # solo dígitos
     ],
 )
 def test_crear_valida_los_campos(admin, seller_role, body):
-    payload = {"name": "Pedro", "last_name": "Pérez", **body}
+    payload = {"name": "Pedro", "last_name": "Pérez", "document_number": "12345"}
+    payload.update(body)
 
     assert admin.post(URL, json=payload).status_code == 422
 
@@ -152,7 +185,7 @@ def test_edicion_parcial_de_la_persona(admin, seller_role):
     assert response.status_code == 200, response.text
     assert response.json()["phone"] == "3109998877"
     assert response.json()["name"] == "PEDRO"
-    assert response.json()["username"] == "pedro.perez"  # no cambia al editar
+    assert response.json()["username"] == driver["username"]  # no cambia al editar
 
 
 def test_desactivar_oculta_sus_asignaciones_del_selector(
@@ -205,6 +238,165 @@ def test_un_usuario_que_no_es_vendedor_no_se_gestiona(admin, data, seller_role):
 
     assert admin.patch(url, json={"phone": "3001234567"}).status_code == 404
     assert admin.get(f"{url}/assignments").status_code == 404
+
+
+# --- Credenciales (usuario y contraseña) -----------------------------------------
+
+
+def _login(api, username, password):
+    return api.post(
+        f"{API}/auth/login", data={"username": username, "password": password}
+    )
+
+
+def test_el_domiciliario_inicia_sesion_con_sus_credenciales(admin, seller_role):
+    _driver(admin, document_number="1075234567")
+
+    assert _login(admin, "us1075234567", "1075234567").status_code == 200
+    assert _login(admin, "us1075234567", "otra").status_code == 401
+
+
+def test_busca_por_documento(admin, seller_role):
+    pedro = _driver(admin, document_number="1075234567")
+    _driver(admin, name="Ana", last_name="Gómez", document_number="2075234567")
+
+    items = admin.get(URL, params={"search": "10752"}).json()["items"]
+
+    assert [row["id_user"] for row in items] == [pedro["id_user"]]
+
+
+def test_editar_usuario_y_documento(admin, db, seller_role):
+    driver = _driver(admin, document_number="1075234567")
+    url = f"{URL}/{driver['id_user']}"
+
+    response = admin.patch(
+        url, json={"username": "  Pedro.Perez ", "document_number": "1075999999"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["username"] == "pedro.perez"  # minúsculas y sin espacios
+    assert body["document_number"] == "1075999999"
+    # Cambiar el documento no cambia la contraseña
+    user = db.get(User, driver["id_user"])
+    assert verify_password("1075234567", user.password)
+
+
+@pytest.mark.parametrize("username", ["ab", "con espacio", "ñandú", None])
+def test_usuario_invalido(admin, seller_role, username):
+    driver = _driver(admin)
+
+    response = admin.patch(f"{URL}/{driver['id_user']}", json={"username": username})
+
+    assert response.status_code == 422
+
+
+def test_usuario_y_documento_unicos_al_editar(admin, data, seller_role):
+    pedro = _driver(admin, document_number="1075234567")
+    ana = _driver(admin, name="Ana", last_name="Gómez")
+    url = f"{URL}/{ana['id_user']}"
+
+    taken_user = admin.patch(url, json={"username": data.taker.username})
+    taken_doc = admin.patch(url, json={"document_number": "1075234567"})
+    same = admin.patch(f"{URL}/{pedro['id_user']}", json={"username": "us1075234567"})
+
+    assert (taken_user.status_code, taken_user.json()["field"]) == (409, "username")
+    assert (taken_doc.status_code, taken_doc.json()["field"]) == (
+        409,
+        "document_number",
+    )
+    assert same.status_code == 200  # el suyo propio no choca
+
+
+def test_el_documento_se_puede_quitar(admin, seller_role):
+    driver = _driver(admin)
+
+    response = admin.patch(f"{URL}/{driver['id_user']}", json={"document_number": None})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["document_number"] is None
+
+
+def test_restablecer_a_una_contrasena_nueva(admin, db, seller_role):
+    driver = _driver(admin, document_number="1075234567")
+
+    response = admin.put(
+        f"{URL}/{driver['id_user']}/password", json={"password": "nueva123"}
+    )
+
+    assert response.status_code == 204, response.text
+    assert _login(admin, "us1075234567", "nueva123").status_code == 200
+    assert _login(admin, "us1075234567", "1075234567").status_code == 401
+
+
+def test_restablecer_al_documento(admin, seller_role):
+    driver = _driver(admin, document_number="1075234567")
+    url = f"{URL}/{driver['id_user']}/password"
+    admin.put(url, json={"password": "nueva123"})
+
+    response = admin.put(url, json={})
+
+    assert response.status_code == 204, response.text
+    assert _login(admin, "us1075234567", "1075234567").status_code == 200
+
+
+def test_restablecer_sin_documento_exige_contrasena(admin, db, seller_role):
+    driver = _driver(admin)
+    admin.patch(f"{URL}/{driver['id_user']}", json={"document_number": None})
+
+    response = admin.put(f"{URL}/{driver['id_user']}/password", json={})
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "DOCUMENT_REQUIRED"
+
+
+@pytest.mark.parametrize("password", ["1234", "x" * 73])
+def test_contrasena_invalida(admin, seller_role, password):
+    driver = _driver(admin)
+
+    response = admin.put(
+        f"{URL}/{driver['id_user']}/password", json={"password": password}
+    )
+
+    assert response.status_code == 422
+
+
+def test_restablecer_cierra_sus_sesiones(admin, db, seller_role):
+    driver = _driver(admin, document_number="1075234567")
+    assert _login(admin, "us1075234567", "1075234567").status_code == 200
+    admin.cookies.clear()
+
+    admin.put(f"{URL}/{driver['id_user']}/password", json={"password": "nueva123"})
+
+    sessions = db.scalars(
+        select(UserSession).where(UserSession.id_user == driver["id_user"])
+    ).all()
+    assert sessions
+    assert all(session.revoked for session in sessions)
+
+
+def test_no_se_cambian_credenciales_de_un_usuario_con_otro_rol(admin, db, seller_role):
+    driver = _driver(admin)
+    other = Role(name="ROL_TEST_CREDENCIALES")
+    db.add(other)
+    db.flush()
+    db.add(UserRole(id_user=driver["id_user"], id_role=other.id_role))
+    db.commit()
+    url = f"{URL}/{driver['id_user']}"
+
+    username = admin.patch(url, json={"username": "otro.usuario"})
+    password = admin.put(f"{url}/password", json={"password": "nueva123"})
+    phone = admin.patch(url, json={"phone": "3001234567"})
+
+    assert (username.status_code, username.json()["code"]) == (422, "DRIVER_PROTECTED")
+    assert (password.status_code, password.json()["code"]) == (422, "DRIVER_PROTECTED")
+    assert phone.status_code == 200  # sus datos personales sí
+
+
+def test_un_usuario_que_no_es_vendedor_no_cambia_de_contrasena(admin, data):
+    url = f"{URL}/{data.taker.id_user}/password"
+
+    assert admin.put(url, json={"password": "nueva123"}).status_code == 404
 
 
 # --- Asignaciones -----------------------------------------------------------------
@@ -266,9 +458,7 @@ def test_sin_uso_cambia_codigo_y_vehiculo_y_se_borra(admin, seller_role, vehicle
     created = _assign(admin, driver["id_user"], vehicles[0].id_vehicle, "45").json()
     url = f"{URL}/{driver['id_user']}/assignments/{created['id_user_vehicle']}"
 
-    edited = admin.patch(
-        url, json={"code": "48", "id_vehicle": vehicles[1].id_vehicle}
-    )
+    edited = admin.patch(url, json={"code": "48", "id_vehicle": vehicles[1].id_vehicle})
     removed = admin.delete(url)
 
     assert edited.status_code == 200, edited.text
@@ -296,9 +486,7 @@ def test_con_pedidos_solo_cambia_el_estado(admin, seller_role, vehicles, create_
     assert (off.json()["active"], off.json()["in_use"]) == (False, True)
 
 
-def test_una_asignacion_inactiva_no_recibe_pedidos(
-    admin, data, seller_role, vehicles
-):
+def test_una_asignacion_inactiva_no_recibe_pedidos(admin, data, seller_role, vehicles):
     driver = _driver(admin)
     created = _assign(admin, driver["id_user"], vehicles[0].id_vehicle).json()
     admin.patch(

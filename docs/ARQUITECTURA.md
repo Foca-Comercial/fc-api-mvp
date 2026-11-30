@@ -1197,19 +1197,31 @@ persona.
 
 - **`GET /drivers/admin?search=&active=&page=&page_size=`** → `Page[DriverAdminRow]`, por
   nombre. `search` busca en nombre + apellido (contiene) o en el inicio de cualquiera de sus
-  códigos. Cada fila trae `codes` (de sus asignaciones activas), `assignments_count` y
-  `protected` (ver abajo).
-- **`POST /drivers/admin`** (`DriverCreate`: nombre, apellido, teléfono de 10 dígitos y
-  correo opcionales): crea persona, usuario y rol `VENDEDOR` en una sola transacción. El
-  usuario es `nombre.apellido` (primera palabra de cada uno, sin tildes; `2`, `3`… si ya
-  existe) y la contraseña inicial es la de la data inicial (`INITIAL_PASSWORD`): hoy el
-  VENDEDOR no inicia sesión; se cambiará al construir su app. 422 `SELLER_ROLE_MISSING` si
-  no existe el rol.
-- **`PATCH /drivers/admin/{id_user}`**: datos de la persona y `active` (desactiva o reactiva
-  usuario y persona). Sus asignaciones dejan de ofrecerse; sus pedidos y cierres se
-  conservan. **Protegido** (422): un usuario con otro rol, p. ej. ADMINISTRADOR
-  (`DRIVER_PROTECTED`: desactivarlo le quitaría el acceso), o dueño del vendedor por defecto
-  (`DEFAULT_SELLER_PROTECTED`). El usuario no cambia al editar el nombre.
+  códigos o de su número de documento. Cada fila trae `document_number`, `codes` (de sus
+  asignaciones activas), `assignments_count` y `protected` (ver abajo).
+- **`POST /drivers/admin`** (`DriverCreate`: nombre, apellido, **número de documento**
+  obligatorio —solo dígitos, 5 a 15, sin tipo—, teléfono de 10 dígitos y correo
+  opcionales): crea persona, usuario y rol `VENDEDOR` en una sola transacción. **El usuario
+  es `us` + documento** (`us1075234567`) **y la contraseña inicial es el documento** (con
+  hash): el personal de esta área cambia seguido y el ADMINISTRADOR le entrega sus
+  credenciales. 409 si el documento ya es de otra persona (`field: document_number`) o el
+  usuario ya existe (`field: username`); 422 `SELLER_ROLE_MISSING` si no existe el rol.
+- **`PATCH /drivers/admin/{id_user}`**: datos de la persona (el documento puede quedar
+  vacío), `username` (único; se normaliza a minúsculas; 3 a 50 de `a-z 0-9 . _ -`) y
+  `active` (desactiva o reactiva usuario y persona). Sus asignaciones dejan de ofrecerse;
+  sus pedidos y cierres se conservan. Cambiar el documento **no** cambia el usuario ni la
+  contraseña (eso es explícito). **Protegido** (422): un usuario con otro rol, p. ej.
+  ADMINISTRADOR (`DRIVER_PROTECTED`: desactivarlo o cambiar su usuario le quitaría o
+  cambiaría el acceso), o dueño del vendedor por defecto (`DEFAULT_SELLER_PROTECTED`, solo
+  para desactivar).
+- **`PUT /drivers/admin/{id_user}/password`** (`DriverPasswordReset`) → 204: restablece la
+  contraseña a la enviada (5 a 72 caracteres) o, sin ella, al número de documento (422
+  `DOCUMENT_REQUIRED` si no lo tiene). **Cierra todas sus sesiones** (revoca sus refresh
+  tokens) en el mismo commit. Las contraseñas se guardan con Argon2: **no se pueden
+  consultar**, solo restablecer; el formulario muestra en ese momento la que quedó. 422
+  `DRIVER_PROTECTED` para un usuario con otro rol. Los domiciliarios creados antes (usuario
+  `nombre.apellido`, contraseña de la data inicial) siguen funcionando: el administrador
+  les registra el documento, cambia su usuario si quiere y restablece su contraseña.
 - **Asignaciones** — `GET/POST /drivers/admin/{id_user}/assignments` y
   `PATCH/DELETE .../assignments/{id_user_vehicle}`:
   - Código de 2 dígitos único (409 `SELLER_CODE_TAKEN`), vehículo existente y activo, y una
@@ -1522,9 +1534,6 @@ Cómo ejecutarlas: ver `README.md`.
   `closure_export.py` cuando Siigo defina columnas y códigos.
 - **Cancelación de pedido**: no existe aún un endpoint `CANCELLED` explícito con sus propias
   reglas de transición.
-- **Contraseña inicial de los domiciliarios**: se crean con la contraseña de la data
-  inicial (`INITIAL_PASSWORD` en `driver_service.py`) porque hoy el VENDEDOR no inicia
-  sesión. Cambiarla (y permitir asignar una) antes de construir la app del domiciliario.
 - **Unificar formato de error 422 de Pydantic** con el formato uniforme de `BusinessError`
   (o resolverlo del lado del frontend con un segundo handler).
 - **Rol de domiciliario operando sus propios pedidos** (marcar entrega desde app móvil).

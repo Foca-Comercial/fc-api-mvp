@@ -49,7 +49,11 @@ class RepositoryDriver:
                 .correlate(UserRole)
             )
             conditions.append(
-                or_(full_name.icontains(filters.search, autoescape=True), has_code)
+                or_(
+                    full_name.icontains(filters.search, autoescape=True),
+                    has_code,
+                    Person.document_number.startswith(filters.search, autoescape=True),
+                )
             )
         if filters.active is not None:
             conditions.append(User.active.is_(filters.active))
@@ -100,6 +104,7 @@ class RepositoryDriver:
                 Person.id_person,
                 Person.name,
                 Person.last_name,
+                Person.document_number,
                 Person.phone,
                 Person.email,
                 User.username,
@@ -168,13 +173,6 @@ class RepositoryDriver:
             )
         )
         return bool(db.scalar(stmt))
-
-    # Usuarios que ya empiezan por `base` (para generar uno libre: base, base2…)
-    def usernames_like(self, db: Session, base: str) -> set[str]:
-        stmt = select(User.username).where(
-            User.username.startswith(base, autoescape=True)
-        )
-        return set(db.scalars(stmt).all())
 
     # ------------------------------------------------------------------
     # Asignaciones (user_vehicle)
