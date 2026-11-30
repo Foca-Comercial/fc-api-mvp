@@ -10,6 +10,7 @@ from app.api.routers.coreModule import (
     archive_router,
     client_route_router,
     client_router,
+    driver_orders_router,
     driver_router,
     order_detail_router,
     order_router,
@@ -98,6 +99,7 @@ app.include_router(shift_closure_router.router, prefix="/api/v1")
 app.include_router(client_route_router.router, prefix="/api/v1")
 app.include_router(archive_router.router, prefix="/api/v1")
 app.include_router(driver_router.router, prefix="/api/v1")
+app.include_router(driver_orders_router.router, prefix="/api/v1")
 
 # Realtime (SSE)
 app.include_router(realtime_router.router, prefix="/api/v1")

@@ -35,6 +35,9 @@ class Subscriber:
 
 AudienceRule = Callable[[Subscriber, RealtimeEvent], bool]
 
+# Clave del scope con el id_user de los domiciliarios de los pedidos del evento
+DRIVER_USER_IDS = "driver_user_ids"
+
 
 def roles(*allowed: RoleName) -> AudienceRule:
     """Regla: lo reciben los usuarios con alguno de estos roles."""
@@ -45,9 +48,28 @@ def roles(*allowed: RoleName) -> AudienceRule:
     return rule
 
 
+def any_of(*rules: AudienceRule) -> AudienceRule:
+    """Regla: basta con que se cumpla una."""
+
+    def rule(subscriber: Subscriber, event: RealtimeEvent) -> bool:
+        return any(r(subscriber, event) for r in rules)
+
+    return rule
+
+
+def own_driver_events(subscriber: Subscriber, event: RealtimeEvent) -> bool:
+    """El domiciliario (VENDEDOR) recibe solo los eventos de sus pedidos: los que
+    traen su id_user en el scope `driver_user_ids` (lo arma order_events.py)."""
+    return subscriber.has_any_role(RoleName.SELLER) and subscriber.id_user in (
+        event.scope.get(DRIVER_USER_IDS) or []
+    )
+
+
 AUDIENCE_RULES: dict[str, AudienceRule] = {
-    # Tablero de despachos: lo opera el GESTOR_COMERCIAL
-    RealtimeEventType.ORDERS_CHANGED.value: roles(RoleName.COMMERCIAL_MANAGER),
+    # Tablero de despachos (GESTOR_COMERCIAL) y vista del domiciliario (sus pedidos)
+    RealtimeEventType.ORDERS_CHANGED.value: any_of(
+        roles(RoleName.COMMERCIAL_MANAGER), own_driver_events
+    ),
 }
 
 

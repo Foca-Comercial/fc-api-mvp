@@ -439,6 +439,77 @@ class RepositoryOrder(BaseRepository[Order, OrderCreate, OrderUpdate]):
         )
         return list(db.execute(stmt).all())
 
+    # ------------------------------------------------------------------
+    # Vista del domiciliario
+    # ------------------------------------------------------------------
+    def get_driver_day_orders(
+        self, db: Session, id_user: int, day: date, id_order: int | None = None
+    ) -> list[Any]:
+        """Pedidos del día asignados a cualquiera de las asignaciones del
+        domiciliario `id_user`, ya despachados o entregados. Primero los que salieron
+        antes. Con `id_order`, solo ese (si es suyo)."""
+        product_line = func.concat(OrderDetail.cant, " × ", Product.name)
+        stmt = (
+            select(
+                Order.id_order,
+                Order.purchase_order,
+                Order.state,
+                Order.estimated_delivery,
+                Order.dispatch_time,
+                Order.delivery_time,
+                Client.name.label("client_name"),
+                Client.address.label("client_address"),
+                Client.phone.label("client_phone"),
+                Neighborhood.name.label("neighborhood_name"),
+                Zone.name.label("zone_name"),
+                func.string_agg(product_line, ", ").label("products"),
+                func.sum(OrderDetail.cant).label("total_quantity"),
+                Order.order_total,
+                Order.payment_method,
+                Order.invoice_type,
+                Order.observations,
+            )
+            .join(UserVehicle, Order.id_user_vehicle == UserVehicle.id_user_vehicle)
+            .join(UserRole, UserVehicle.id_user_role == UserRole.id_user_role)
+            .join(Client, Order.id_client == Client.id_client)
+            .join(Neighborhood, Client.id_neighborhood == Neighborhood.id_neighborhood)
+            .join(Zone, Neighborhood.id_zone == Zone.id_zone)
+            .join(OrderDetail, Order.id_order == OrderDetail.id_order)
+            .join(Product, OrderDetail.id_product == Product.id_product)
+            .where(
+                UserRole.id_user == id_user,
+                Order.delivery_date == day,
+                Order.state.in_((OrderState.DISPATCHED, OrderState.DELIVERED)),
+            )
+            .group_by(
+                Order.id_order,
+                Client.name,
+                Client.address,
+                Client.phone,
+                Neighborhood.name,
+                Zone.name,
+            )
+            .order_by(Order.dispatch_time.asc().nulls_last(), Order.id_order)
+        )
+        if id_order is not None:
+            stmt = stmt.where(Order.id_order == id_order)
+        return list(db.execute(stmt).all())
+
+    def get_order_items(self, db: Session, id_order: int) -> list[Any]:
+        stmt = (
+            select(
+                Product.code.label("product_code"),
+                Product.name.label("product_name"),
+                OrderDetail.cant,
+                OrderDetail.unit_price,
+                OrderDetail.subtotal,
+            )
+            .join(Product, OrderDetail.id_product == Product.id_product)
+            .where(OrderDetail.id_order == id_order)
+            .order_by(OrderDetail.id_order_detail)
+        )
+        return list(db.execute(stmt).all())
+
     # Obtiene los detalles de un pedido
     def get_order_with_full_relations(self, db: Session, id_order: int) -> Order | None:
         stmt = (

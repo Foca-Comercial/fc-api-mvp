@@ -224,3 +224,21 @@ def test_stream_keeps_going_if_active_check_fails():
         assert chunks[2] == ": ping\n\n"
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Audiencia del domiciliario (VENDEDOR): solo los eventos de sus pedidos
+# ---------------------------------------------------------------------------
+def test_seller_receives_only_events_of_his_orders():
+    seller = Subscriber(id_user=3, roles=frozenset({"VENDEDOR"}))
+    mine = RealtimeEvent(type=ORDERS, scope={"driver_user_ids": [3, 8]})
+    other = RealtimeEvent(type=ORDERS, scope={"driver_user_ids": [8]})
+    no_driver = RealtimeEvent(type=ORDERS)
+    assert can_receive(seller, mine)
+    assert not can_receive(seller, other)
+    assert not can_receive(seller, no_driver)
+    # El gestor recibe todos; un usuario sin rol VENDEDOR no entra por el scope
+    assert can_receive(MANAGER, other)
+    assert not can_receive(
+        NO_ROLES, RealtimeEvent(type=ORDERS, scope={"driver_user_ids": [4]})
+    )

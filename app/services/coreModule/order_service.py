@@ -734,8 +734,21 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         return order
 
     # Marcar pdido como entregado
-    def deliver_order(self, db: Session, id_order: int) -> Order:
+    def deliver_order(
+        self, db: Session, id_order: int, *, id_user_driver: int | None = None
+    ) -> Order:
+        """DISPATCHED -> DELIVERED con la hora de Bogotá.
+
+        `id_user_driver`: lo marca el propio domiciliario (vista del domiciliario).
+        Solo puede con los pedidos de hoy asignados a él; cualquier otro responde
+        404, igual que si no existiera. Se valida con la fila ya bloqueada, así una
+        reasignación simultánea no se cuela.
+        """
         order = self.get_for_update(db, id_order)
+        if id_user_driver is not None and not self.is_driver_order_today(
+            order, id_user_driver
+        ):
+            raise EntityNotFoundError("Pedido", id_order)
 
         if order.state != OrderState.DISPATCHED:
             raise BusinessValidationError(
@@ -752,6 +765,16 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
         db.commit()
         db.refresh(order)
         return order
+
+    @staticmethod
+    def is_driver_order_today(order: Order, id_user: int) -> bool:
+        """El pedido es de hoy y está asignado a una asignación del domiciliario."""
+        assignment = order.user_vehicle
+        return (
+            assignment is not None
+            and assignment.user_role.id_user == id_user
+            and order.delivery_date == today_bogota()
+        )
 
     def _validate_items(self, db: Session, items: list[OrderItemInput]) -> None:
         self._ensure_no_duplicate_products(items)
@@ -928,12 +951,16 @@ class OrderService(BaseService[Order, OrderCreate, OrderUpdate]):
             # el anterior podría repetir un PO en el tablero de ese día)
             db_obj.purchase_order = self._next_purchase_order(db, new_date)
         # Antes del commit que hace repository.update. Si se reprograma, avisa al
-        # día de origen (db_obj aún lo tiene) y al de destino.
+        # día de origen (db_obj aún lo tiene) y al de destino; si se reasigna, al
+        # domiciliario anterior (db_obj aún lo tiene) y al nuevo.
         publish_orders_changed(
             db,
             OrderChangeAction.UPDATED,
             [db_obj],
             extra_dates=[new_date] if new_date is not None else [],
+            extra_user_vehicles=[obj_in.id_user_vehicle]
+            if "id_user_vehicle" in obj_in.model_fields_set
+            else [],
         )
         return self.repository.update(db, db_obj=db_obj, obj_in=obj_in)
 

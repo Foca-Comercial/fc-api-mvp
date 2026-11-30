@@ -25,7 +25,9 @@ def _only_event(events, action: str):
     event = events[0]
     assert event.type == ORDERS_CHANGED
     assert event.data["action"] == action
-    assert event.scope == {}  # nada del servidor viaja al navegador
+    # El scope (solo servidor) a lo sumo trae los domiciliarios de los pedidos
+    assert set(event.scope) <= {"driver_user_ids"}
+    assert "driver_user_ids" not in event.to_client_json()
     return event.data
 
 
@@ -282,3 +284,53 @@ def test_reenviar_los_mismos_productos_no_publica(
     )
     assert response.status_code == 200, response.text
     assert realtime_events == []
+
+
+# --- Domiciliarios afectados (scope del evento) ---------------------------------
+
+
+def _driver_user_id(data) -> int:
+    return data.user_vehicle.user_role.id_user
+
+
+def test_pedido_sin_domiciliario_no_lleva_scope(client, create_order, realtime_events):
+    create_order()
+    assert realtime_events[0].scope == {}
+
+
+def test_evento_lleva_al_domiciliario_del_pedido(
+    client, create_order, data, realtime_events
+):
+    order = create_order(id_user_vehicle=data.user_vehicle.id_user_vehicle)
+    realtime_events.clear()
+    client.post(f"{API}/orders/{order['id_order']}/dispatch")
+    assert realtime_events[0].scope == {"driver_user_ids": [_driver_user_id(data)]}
+
+
+def test_reasignar_avisa_al_domiciliario_anterior_y_al_nuevo(
+    client, create_order, data, default_seller, realtime_events
+):
+    order = create_order(id_user_vehicle=data.user_vehicle.id_user_vehicle)
+    realtime_events.clear()
+    response = client.patch(
+        f"{API}/orders/{order['id_order']}",
+        json={"id_user_vehicle": default_seller.id_user_vehicle},
+    )
+    assert response.status_code == 200, response.text
+    assert realtime_events[0].scope == {
+        "driver_user_ids": sorted(
+            [_driver_user_id(data), default_seller.user_role.id_user]
+        )
+    }
+
+
+def test_quitar_el_domiciliario_avisa_al_anterior(
+    client, create_order, data, realtime_events
+):
+    order = create_order(id_user_vehicle=data.user_vehicle.id_user_vehicle)
+    realtime_events.clear()
+    response = client.patch(
+        f"{API}/orders/{order['id_order']}", json={"id_user_vehicle": None}
+    )
+    assert response.status_code == 200, response.text
+    assert realtime_events[0].scope == {"driver_user_ids": [_driver_user_id(data)]}

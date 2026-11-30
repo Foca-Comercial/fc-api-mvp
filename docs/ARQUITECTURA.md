@@ -1354,14 +1354,17 @@ los endpoints de siempre, con sus filtros y permisos. Así no se duplica lógica
 `{"action": "...", "ids": [...], "dates": ["AAAA-MM-DD"]}`. Lo publican la creación
 (individual y por ruta: un evento con todos los pedidos), `dispatch` y `dispatch-batch`,
 `deliver`, `cancel`, el `PATCH` (con el día de origen y el de destino si se reprograma) y
-`PUT /items-order` (solo si la lista cambió). Una operación que falla no publica.
+`PUT /items-order` (solo si la lista cambió). Una operación que falla no publica. Su
+`scope` lleva `driver_user_ids`: el `id_user` de los domiciliarios de esos pedidos (una
+consulta por evento), incluido el anterior si el `PATCH` lo reasignó o lo quitó.
 
 **Audiencia (`audience.py`), seguro por defecto como `SecuredRouter`:** el navegador no
 elige qué escuchar. ADMINISTRADOR recibe todo, `resync` le llega a todos y un tipo sin
 regla en `AUDIENCE_RULES` solo le llega al ADMINISTRADOR. `orders.changed` →
-`GESTOR_COMERCIAL`. Una regla recibe el suscriptor y el evento, así puede filtrar por el
-`scope` (la vista del domiciliario filtrará por el `id_user` de sus pedidos). El filtro se
-aplica en el broker, antes de encolar.
+`GESTOR_COMERCIAL` (todos) o `VENDEDOR` **solo si su `id_user` está en
+`scope.driver_user_ids`** (`own_driver_events`): cada domiciliario recibe únicamente los
+eventos de sus pedidos. Una regla recibe el suscriptor y el evento, así puede filtrar por
+el `scope`; se combinan con `any_of`. El filtro se aplica en el broker, antes de encolar.
 
 **Oyente (`listener.py`).** Uno por proceso, en un hilo, con una conexión `psycopg2`
 dedicada (fuera del pool, con keepalives). Se arranca y detiene en el `lifespan` de
@@ -1394,6 +1397,32 @@ reconexión responde 401.
 - **Apagado:** uvicorn espera a que terminen las conexiones abiertas antes de apagarse (o
   recargar con `--reload`), y un stream no termina solo: el comando de arranque lleva
   `--timeout-graceful-shutdown` (ver README). Los navegadores se reconectan.
+
+### Vista del domiciliario — `/drivers/me/orders`
+
+El domiciliario (rol `VENDEDOR`) inicia sesión con sus credenciales (ver "Domiciliarios y
+asignaciones") y solo tiene esta vista. Router `driver_orders_router.py`, servicio
+`driver_orders_service.py`, consulta `order_repository.get_driver_day_orders`, schemas
+`driver_order_schema.py`.
+
+- **`GET /drivers/me/orders`** → `list[DriverOrderRow]`: sus pedidos **de hoy** (Bogotá)
+  asignados a cualquiera de sus asignaciones (vehículos), en `DISPATCHED` (por entregar) o
+  `DELIVERED`. Los pendientes siguen en la empresa y los cancelados no salen. Cada fila trae
+  lo necesario para entregar: cliente (nombre, dirección, teléfono, barrio, zona),
+  productos en texto (`"2 × BOLSA HIELO 2KG, …"`), cantidad total, total, método de pago,
+  tipo de factura, observación y horas (estimada, despacho, entrega). Sin auditoría ni
+  datos de otros domiciliarios. Buscar por cliente y filtrar por zona se hace en el
+  navegador (lista corta).
+- **`GET /drivers/me/orders/{id_order}`** → `DriverOrderDetail` (lo mismo + `items`).
+- **`POST /drivers/me/orders/{id_order}/deliver`** → `DriverOrderDetail`: reutiliza
+  `OrderService.deliver_order(..., id_user_driver=)` (misma transición `DISPATCHED →
+  DELIVERED`, hora de Bogotá y evento en tiempo real). La propiedad se valida **con la fila
+  ya bloqueada** (`get_for_update`), así una reasignación simultánea no se cuela.
+- **Un pedido ajeno, de otro día o inexistente responde 404** (no se revela). Otros roles:
+  403 (`roles=["VENDEDOR"]`; el ADMINISTRADOR pasa por el bypass pero solo vería los
+  asignados a él).
+- **Tiempo real:** el mismo stream `GET /events/stream`; la regla `own_driver_events` le
+  manda solo los eventos de sus pedidos (asignados, reasignados, despachados, editados).
 
 ### Ciclo de vida del pedido — máquina de estados
 
@@ -1523,7 +1552,11 @@ Cómo ejecutarlas: ver `README.md`.
   (`test_realtime_core.py`); eventos de cada operación del pedido y ninguno si falla, con
   el fixture `realtime_events` (`test_realtime_orders.py`); NOTIFY que solo llega al
   confirmar y el oyente real (`test_realtime_notify.py`, los únicos que hacen `commit`:
-  solo de `pg_notify`); autenticación del stream (`test_realtime_stream.py`). La suite
+  solo de `pg_notify`); autenticación del stream (`test_realtime_stream.py`).
+- **Vista del domiciliario:** solo sus pedidos de hoy despachados o entregados, 404 para
+  los ajenos, entregar (y no dos veces, ni pendientes, ni reasignados), en
+  `test_driver_orders.py`; el `scope` con los domiciliarios afectados en
+  `test_realtime_orders.py`. La suite
   corre con `REALTIME_ENABLED=false` (sin oyente en cada `TestClient`).
 
 ---
@@ -1536,7 +1569,6 @@ Cómo ejecutarlas: ver `README.md`.
   reglas de transición.
 - **Unificar formato de error 422 de Pydantic** con el formato uniforme de `BusinessError`
   (o resolverlo del lado del frontend con un segundo handler).
-- **Rol de domiciliario operando sus propios pedidos** (marcar entrega desde app móvil).
 - **Validación y auditoría de `unit_price`** frente a `effective_price`.
 
 ---
